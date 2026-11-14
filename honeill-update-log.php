@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Honeill Update Log
  * Description: Know exactly what changed and when. Logs every plugin install, update, activation, deactivation and deletion — with who did it, the from/to version, and whether it worked — all viewable and exportable under Tools.
- * Version: 1.1.0
+ * Version: 1.1.1
  * Author: Hayden O'Neill
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -24,7 +24,7 @@ final class Honeill_Update_Log
     const OPT_DB_VERSION = 'honeill_update_log_db_version';
     const OPT_SNAPSHOT   = 'honeill_update_log_versions';
     const CRON_PRUNE     = 'honeill_update_log_prune';
-    const DB_VERSION     = '1';
+    const DB_VERSION     = '2';
     const RETENTION_DAYS = 365;
     const MAX_ROWS       = 5000;
     const PER_PAGE       = 50;
@@ -32,12 +32,24 @@ final class Honeill_Update_Log
     /** @var array<string,string> plugin file => version captured just before an update */
     private static $pre = array();
 
+    /** @var array<string,bool> plugin file => whether its package installed without error */
+    private static $results = array();
+
+    /** @var array<string,array<string,string>> plugin folder => (file => version) present before an install/upload overwrote it */
+    private static $pre_install = array();
+
+    /** @var array<string,array<string,string>> plugin file => name/version captured just before deletion */
+    private static $pre_delete = array();
+
     public static function boot(): void
     {
         add_filter('upgrader_pre_install', array(__CLASS__, 'capture_pre'), 10, 2);
+        add_filter('upgrader_source_selection', array(__CLASS__, 'capture_pre_install'), 10, 4);
+        add_filter('upgrader_install_package_result', array(__CLASS__, 'capture_result'), 10, 2);
         add_action('upgrader_process_complete', array(__CLASS__, 'on_upgrade'), 10, 2);
         add_action('activated_plugin', array(__CLASS__, 'on_activate'), 10, 2);
         add_action('deactivated_plugin', array(__CLASS__, 'on_deactivate'), 10, 2);
+        add_action('delete_plugin', array(__CLASS__, 'capture_pre_delete'));
         add_action('deleted_plugin', array(__CLASS__, 'on_delete'), 10, 2);
 
         add_action('admin_init', array(__CLASS__, 'admin_init'));
@@ -54,7 +66,6 @@ final class Honeill_Update_Log
     public static function activate(): void
     {
         self::create_table();
-        self::refresh_snapshot(true);
         if (!wp_next_scheduled(self::CRON_PRUNE)) {
             wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', self::CRON_PRUNE);
         }
@@ -73,11 +84,12 @@ final class Honeill_Update_Log
         // Self-heal if the table is missing (e.g. plugin updated without re-activation).
         if (get_option(self::OPT_DB_VERSION) !== self::DB_VERSION) {
             self::create_table();
+            // The pre-1.1.1 per-request plugin snapshot is no longer used.
+            delete_option(self::OPT_SNAPSHOT);
         }
         if (!wp_next_scheduled(self::CRON_PRUNE)) {
             wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', self::CRON_PRUNE);
         }
-        self::refresh_snapshot();
     }
 
     private static function table(): string
@@ -119,15 +131,6 @@ final class Honeill_Update_Log
      * Plugin metadata helpers
      * --------------------------------------------------------------------- */
 
-    /** @return array<string,array> file => plugin header data */
-    private static function all_plugins(): array
-    {
-        if (!function_exists('get_plugins')) {
-            require_once ABSPATH . 'wp-admin/includes/plugin.php';
-        }
-        return get_plugins();
-    }
-
     /** @return array|null header data for one plugin file, or null if it's gone */
     private static function plugin_data(string $file): ?array
     {
@@ -140,31 +143,6 @@ final class Honeill_Update_Log
         }
         $data = get_plugin_data($path, false, false);
         return !empty($data['Name']) ? $data : null;
-    }
-
-    /** Cache name+version of every installed plugin (needed for delete, where files are gone). */
-    public static function refresh_snapshot($force = false): void
-    {
-        static $done = false;
-        if ($done && !$force) {
-            return;
-        }
-        $done = true;
-
-        $map = array();
-        foreach (self::all_plugins() as $file => $data) {
-            $map[$file] = array(
-                'name'    => isset($data['Name']) ? $data['Name'] : $file,
-                'version' => isset($data['Version']) ? $data['Version'] : '',
-            );
-        }
-        update_option(self::OPT_SNAPSHOT, $map, false);
-    }
-
-    private static function snapshot(string $file): array
-    {
-        $map = get_option(self::OPT_SNAPSHOT, array());
-        return is_array($map) && isset($map[$file]) ? $map[$file] : array();
     }
 
     /** Plugin files referenced by an upgrader $hook_extra (bulk 'plugins' or single 'plugin'). */
@@ -186,15 +164,48 @@ final class Honeill_Update_Log
     /** Filter: record each plugin's version BEFORE it is overwritten by an update. Must return $response. */
     public static function capture_pre($response, $hook_extra)
     {
-        if (is_array($hook_extra) && ($hook_extra['type'] ?? '') === 'plugin') {
+        // Single and automatic updates pass type=plugin; bulk updates pass only the plugin file.
+        if (is_array($hook_extra) && (isset($hook_extra['plugin']) || ($hook_extra['type'] ?? '') === 'plugin')) {
             foreach (self::extract_plugins($hook_extra) as $file) {
                 $data = self::plugin_data($file);
                 if ($data) {
-                    self::$pre[$file] = isset($data['Version']) ? $data['Version'] : '';
+                    self::$pre[$file] = isset($data['Version']) ? (string) $data['Version'] : '';
                 }
             }
         }
         return $response;
+    }
+
+    /**
+     * Filter: before an install (or an uploaded ZIP replacing an existing plugin) is copied into
+     * place, note whatever already lives in the destination folder, so a replacement is logged as
+     * an update with the version it came from. Must return $source.
+     */
+    public static function capture_pre_install($source, $remote_source = '', $upgrader = null, $hook_extra = array())
+    {
+        if (is_array($hook_extra) && ($hook_extra['type'] ?? '') === 'plugin' && ($hook_extra['action'] ?? '') === 'install' && is_string($source)) {
+            $folder = basename(untrailingslashit($source));
+            if ($folder !== '' && $folder !== '.' && is_dir(WP_PLUGIN_DIR . '/' . $folder)) {
+                if (!function_exists('get_plugins')) {
+                    require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                }
+                $existing = array();
+                foreach (get_plugins('/' . $folder) as $file => $data) {
+                    $existing[$folder . '/' . $file] = isset($data['Version']) ? (string) $data['Version'] : '';
+                }
+                self::$pre_install[$folder] = $existing;
+            }
+        }
+        return $source;
+    }
+
+    /** Filter: remember whether each plugin package installed cleanly (per plugin, so bulk updates are accurate). */
+    public static function capture_result($result, $hook_extra)
+    {
+        if (is_array($hook_extra) && !empty($hook_extra['plugin'])) {
+            self::$results[(string) $hook_extra['plugin']] = !is_wp_error($result);
+        }
+        return $result;
     }
 
     public static function on_upgrade($upgrader, $hook_extra): void
@@ -203,28 +214,68 @@ final class Honeill_Update_Log
             return;
         }
 
-        $event = (($hook_extra['action'] ?? '') === 'install') ? 'install' : 'update';
+        if (($hook_extra['action'] ?? '') === 'install') {
+            self::on_install($upgrader);
+            return;
+        }
+
         $files = self::extract_plugins($hook_extra);
         $result = isset($upgrader->result) ? $upgrader->result : null;
 
         foreach ($files as $file) {
             $data = self::plugin_data($file);
-            $to   = $data && isset($data['Version']) ? $data['Version'] : '';
-            $name = $data && !empty($data['Name']) ? $data['Name'] : self::display_name($file);
-            $from = ($event === 'install') ? '' : (self::$pre[$file] ?? self::snapshot($file)['version'] ?? '');
+            $to   = $data && isset($data['Version']) ? (string) $data['Version'] : '';
+            $name = $data && !empty($data['Name']) ? (string) $data['Name'] : self::display_name($file);
+            $from = self::$pre[$file] ?? '';
 
-            // Best-effort success: a readable new version means the files landed.
-            $ok = ($to !== '');
-            if (is_array($result) && isset($result[$file]) && is_wp_error($result[$file])) {
-                $ok = false;
-            } elseif (is_wp_error($result) && count($files) === 1) {
+            if (isset(self::$results[$file])) {
+                $ok = self::$results[$file] && $to !== '';
+            } elseif (isset(self::$pre[$file])) {
+                // WordPress < 5.7 reports no per-plugin result: a readable version means the files landed.
+                $ok = ($to !== '') && !(is_wp_error($result) && count($files) === 1);
+            } else {
+                // The package never reached the install step (download or unpack failed).
                 $ok = false;
             }
 
-            self::insert($event, $name, $file, $from, $to, $ok);
+            // A failed update leaves (or restores) the old files: log the version still installed as
+            // "from", and no "to".
+            self::insert('update', $name, $file, $ok ? $from : ($from !== '' ? $from : $to), $ok ? $to : '', $ok);
+        }
+    }
+
+    /** An install, or an uploaded ZIP that replaced an existing plugin (logged as an update). */
+    private static function on_install($upgrader): void
+    {
+        $file = '';
+        if (is_object($upgrader) && method_exists($upgrader, 'plugin_info')) {
+            $file = (string) $upgrader->plugin_info();
         }
 
-        self::refresh_snapshot(true);
+        $skin_result = (is_object($upgrader) && isset($upgrader->skin->result)) ? $upgrader->skin->result : null;
+        $failed = is_wp_error($skin_result) || $file === '';
+
+        if ($file === '') {
+            // Nothing landed. Name the package if WordPress read its header before failing.
+            $new = (is_object($upgrader) && !empty($upgrader->new_plugin_data) && is_array($upgrader->new_plugin_data)) ? $upgrader->new_plugin_data : array();
+            if (!empty($new['Name'])) {
+                self::insert('install', (string) $new['Name'], '', '', '', false);
+            }
+            return;
+        }
+
+        $folder   = strpos($file, '/') !== false ? strstr($file, '/', true) : '';
+        $existing = ($folder !== '' && isset(self::$pre_install[$folder])) ? self::$pre_install[$folder] : array();
+        $data     = self::plugin_data($file);
+        $name     = $data && !empty($data['Name']) ? (string) $data['Name'] : self::display_name($file);
+        $to       = $data && isset($data['Version']) ? (string) $data['Version'] : '';
+        $ok       = !$failed && $to !== '';
+
+        if (array_key_exists($file, $existing)) {
+            self::insert('update', $name, $file, $existing[$file], $ok ? $to : '', $ok);
+        } else {
+            self::insert('install', $name, $file, '', $to, $ok);
+        }
     }
 
     public static function on_activate($plugin, $network_wide = false): void
@@ -239,23 +290,36 @@ final class Honeill_Update_Log
         self::insert('deactivate', $data['Name'] ?? self::display_name($plugin), (string) $plugin, '', $data['Version'] ?? '', true);
     }
 
+    /** Action: read name/version while the files still exist — they are gone by the time "deleted_plugin" fires. */
+    public static function capture_pre_delete($plugin_file): void
+    {
+        $data = self::plugin_data((string) $plugin_file);
+        if ($data) {
+            self::$pre_delete[(string) $plugin_file] = array(
+                'name'    => (string) $data['Name'],
+                'version' => isset($data['Version']) ? (string) $data['Version'] : '',
+            );
+        }
+    }
+
     public static function on_delete($plugin_file, $deleted = true): void
     {
-        // Files are already gone here — pull name/version from the cached snapshot.
-        $snap = self::snapshot((string) $plugin_file);
+        $plugin_file = (string) $plugin_file;
+        $snap = self::$pre_delete[$plugin_file] ?? array();
         self::insert(
             'delete',
             $snap['name'] ?? self::display_name($plugin_file),
-            (string) $plugin_file,
+            $plugin_file,
             '',
             $snap['version'] ?? '',
             (bool) $deleted
         );
     }
 
-    private static function display_name(string $file): string
+    private static function display_name($file): string
     {
         // Fall back to the folder/file name when no header is available.
+        $file  = (string) $file;
         $parts = explode('/', $file);
         return $parts[0] !== '' ? $parts[0] : $file;
     }
@@ -273,22 +337,30 @@ final class Honeill_Update_Log
         }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- writing to this plugin's own audit table; not cacheable
+        // Values longer than their column make $wpdb->insert() refuse the whole row, which would let
+        // a plugin with an over-long name or version slip past the log. Trim to fit instead.
         $wpdb->insert(
             self::table(),
             array(
                 'logged_at'    => current_time('mysql', true), // GMT
                 'event'        => $event,
                 'item_type'    => 'plugin',
-                'item_name'    => $name !== '' ? $name : $slug,
-                'item_slug'    => $slug,
-                'version_from' => $from,
-                'version_to'   => $to,
+                'item_name'    => self::fit($name !== '' ? $name : $slug, 191),
+                'item_slug'    => self::fit($slug, 191),
+                'version_from' => self::fit($from, 32),
+                'version_to'   => self::fit($to, 32),
                 'success'      => $success ? 1 : 0,
                 'user_id'      => $uid,
-                'user_name'    => $user_name,
+                'user_name'    => self::fit((string) $user_name, 191),
             ),
             array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%d', '%s')
         );
+    }
+
+    private static function fit(string $value, int $length): string
+    {
+        $value = wp_check_invalid_utf8($value, true);
+        return mb_strlen($value) > $length ? mb_substr($value, 0, $length) : $value;
     }
 
     /* -----------------------------------------------------------------------
@@ -411,7 +483,7 @@ final class Honeill_Update_Log
         echo '</form>';
 
         if (self::can_clear()) {
-            echo ' <form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display:inline">';
+            echo ' <form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display:inline" onsubmit="return confirm(' . esc_attr(wp_json_encode(__('Clear the whole log? This cannot be undone.', 'honeill-update-log'))) . ');">';
             wp_nonce_field('honeill_update_log_clear');
             echo '<input type="hidden" name="action" value="honeill_update_log_clear">';
             submit_button(__('Clear log', 'honeill-update-log'), 'delete', 'submit', false);
@@ -438,9 +510,15 @@ final class Honeill_Update_Log
             $fmt = get_option('date_format') . ' ' . get_option('time_format');
             foreach ($rows as $row) {
                 $when = wp_date($fmt, strtotime($row->logged_at . ' UTC'));
-                $version = $row->version_from !== '' && $row->version_to !== ''
-                    ? $row->version_from . ' → ' . $row->version_to
-                    : ($row->version_to !== '' ? $row->version_to : '—');
+                if ($row->version_from !== '' && $row->version_to !== '') {
+                    $version = $row->version_from . ' → ' . $row->version_to;
+                } elseif ($row->version_to !== '') {
+                    $version = $row->version_to;
+                } elseif ($row->version_from !== '') {
+                    $version = $row->version_from;
+                } else {
+                    $version = '—';
+                }
                 $label = $events[$row->event] ?? $row->event;
                 $result = $row->success
                     ? '<span style="color:#2271b1">' . esc_html__('Success', 'honeill-update-log') . '</span>'
@@ -502,29 +580,30 @@ final class Honeill_Update_Log
 
         // phpcs:disable WordPress.WP.AlternativeFunctions -- streaming a CSV download to php://output is the standard approach; WP_Filesystem cannot stream to the client.
         $out = fopen('php://output', 'w');
-        fputcsv($out, array('Logged at (UTC)', 'Event', 'Plugin', 'File', 'From', 'To', 'Success', 'By'));
+        // Explicit separator/enclosure/escape: RFC 4180 output, and no PHP 8.4 deprecation notice.
+        fputcsv($out, array('Logged at (UTC)', 'Event', 'Plugin', 'File', 'From', 'To', 'Success', 'By'), ',', '"', '');
         foreach ($rows as $row) {
             fputcsv($out, array(
                 $row['logged_at'],
                 $row['event'],
                 self::csv_safe($row['item_name']),
                 self::csv_safe($row['item_slug']),
-                $row['version_from'],
-                $row['version_to'],
+                self::csv_safe($row['version_from']),
+                self::csv_safe($row['version_to']),
                 $row['success'] ? 'yes' : 'no',
                 self::csv_safe($row['user_name']),
-            ));
+            ), ',', '"', '');
         }
         fclose($out);
         // phpcs:enable WordPress.WP.AlternativeFunctions
         exit;
     }
 
-    /** Neutralise spreadsheet formula injection in free-text cells. */
+    /** Neutralise spreadsheet formula injection in free-text cells (names and versions come from plugin headers). */
     private static function csv_safe($value): string
     {
         $value = (string) $value;
-        if ($value !== '' && in_array($value[0], array('=', '+', '-', '@'), true)) {
+        if ($value !== '' && in_array($value[0], array('=', '+', '-', '@', "\t", "\r"), true)) {
             return "'" . $value;
         }
         return $value;

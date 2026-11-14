@@ -2,9 +2,9 @@
 Contributors: honeill
 Tags: audit log, activity log, plugins, update history, changelog
 Requires at least: 5.6
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.1.0
+Stable tag: 1.1.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -41,7 +41,7 @@ Everything is stored in a single custom table in your own database. The plugin m
 
 = Where is the log stored? =
 
-In a custom table (`{prefix}_honeill_update_log`) in your site's database. Deleting the plugin removes that table.
+In a custom table (`{prefix}honeill_update_log`, e.g. `wp_honeill_update_log`) in your site's database. Deleting the plugin removes that table (on every site of a multisite network).
 
 = Does it log theme or WordPress core updates? =
 
@@ -65,6 +65,15 @@ Clearing is limited to administrators (super admins on multisite), and every cle
 
 == Changelog ==
 
+= 1.1.1 =
+* Fixed: plugin installs were not being logged. Uploading a ZIP that replaces an installed plugin is now logged as an update, with the version it came from.
+* Security: a plugin with a very long name or version could avoid being logged at all. Values are now trimmed to fit instead.
+* Fixed: failed updates (download, unpack or install errors) could be recorded as successful. Bulk updates now record each plugin's own result, and capture the "from" version too.
+* Fixed: deleted plugins' name and version are read just before deletion. The log no longer re-reads every plugin's header on each admin page load.
+* Security: the CSV export neutralises spreadsheet formulas in every text cell (including tab and carriage-return prefixes) and writes standard RFC 4180 CSV without PHP 8.4 deprecation notices.
+* "Clear log" now asks for confirmation.
+* Uninstall now cleans up every site on a multisite network.
+
 = 1.1.0 =
 * Hardened "Clear log": administrators only (super admins on multisite), the clear is itself logged so it can't be done silently, and it can be disabled via the honeill_update_log_can_clear filter.
 * Added a "Log cleared" event type, shown in the log and the events filter.
@@ -72,3 +81,8 @@ Clearing is limited to administrators (super admins on multisite), and every cle
 
 = 1.0.0 =
 * Initial release: logs plugin install, update (from/to version), activate, deactivate and delete, with user, timestamp and success. Tools screen with filtering, pagination, CSV export and daily auto-prune.
+
+== Upgrade Notice ==
+
+= 1.1.1 =
+Installs are now logged, failed updates are recorded correctly, and a plugin can no longer slip past the log with an over-long version string.
